@@ -1,5 +1,5 @@
 import { connection } from "next/server";
-import { listModels, candidates, getSettings, saveSettings, ROLE_LABELS, usageSnapshot, hasApiKey, type Role } from "@/lib/server/openrouter";
+import { listModels, candidates, getSettings, saveSettings, ROLE_LABELS, usageSnapshot, hasApiKey, lastAIError, type Role } from "@/lib/server/openrouter";
 import { guard, json } from "@/lib/server/http";
 
 export async function GET(req: Request) {
@@ -10,7 +10,7 @@ export async function GET(req: Request) {
     const settings = await getSettings();
     const roles = await Promise.all((Object.keys(ROLE_LABELS) as Role[]).map(async (r) => ({ role: r, label: ROLE_LABELS[r], pinned: settings.roles[r] ?? [], candidates: (await candidates(r)).slice(0, 8).map((m) => m.id) })));
     const free = models.filter((m) => m.free);
-    return json({ hasKey: hasApiKey(), error, fetchedAt, settings, roles, usage: usageSnapshot(), models: (settings.allowPaid ? models : free).map((m) => ({ id: m.id, name: m.name, context: m.context, input: m.input, free: m.free, structured: m.structured })) });
+    return json({ hasKey: hasApiKey(), error, lastError: recentAIError(), fetchedAt, settings, roles, usage: usageSnapshot(), models: (settings.allowPaid ? models : free).map((m) => ({ id: m.id, name: m.name, context: m.context, input: m.input, free: m.free, structured: m.structured })) });
   });
 }
 
@@ -23,4 +23,9 @@ export async function PUT(req: Request) {
     await saveSettings(s);
     return json({ settings: s });
   });
+}
+
+function recentAIError() {
+  const e = lastAIError();
+  return e && Date.now() - e.at < 6 * 3600_000 ? e : null;
 }

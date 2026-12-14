@@ -16,6 +16,7 @@ export default function ModelsPanel() {
   return (
     <div className="panel">
       {!info.hasKey && <div className="card flat" style={{ fontSize: 12.5 }}><strong>OpenRouter 키가 없어요</strong><span>서버의 <code>.env.local</code>에 <code>OPENROUTER_API_KEY</code>를 넣고 서버를 다시 시작하면 AI 분석, 질문, 계획, 수정 요청이 켜져요. 키는 서버에만 있고 브라우저로 보내지지 않아요. 그 전까지는 규칙 기반으로 동작해요.</span></div>}
+      {info.lastError && <div className="card flat" style={{ fontSize: 12.5 }}><strong>최근 AI 오류: {info.lastError.reason}</strong><span>{info.lastError.hint}</span><span className="faint" style={{ fontSize: 11, wordBreak: "break-all" }}>{info.lastError.raw}</span></div>}
       {info.error && <div className="badge warn" style={{ height: "auto", padding: 8, whiteSpace: "normal" }}>{info.error}</div>}
       <div className="row">
         <span className="grow faint" style={{ fontSize: 12 }}>무료 모델 {info.models.filter((m) => m.free).length}개{info.fetchedAt ? `, ${new Date(info.fetchedAt).toLocaleTimeString("ko-KR")} 기준` : ""}</span>

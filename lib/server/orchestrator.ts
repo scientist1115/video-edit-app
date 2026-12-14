@@ -4,10 +4,10 @@
 //
 //   request → intent → media analysis → adaptive questions → plan → approval
 //   → validated commands → edit engine → review → (render) → saved in project
-import type { Project, ChatMessage, EditPlan, MediaAsset } from "../types";
+import type { Project, ChatMessage, EditPlan, MediaAsset, LibraryTrack } from "../types";
 import { uid } from "../id";
 import { updateProject, loadProject, loadLibrary, withLock } from "./storage";
-import { chat, extractJson, AIUnavailableError, hasApiKey, type Role } from "./openrouter";
+import { chat, extractJson, AIUnavailableError, hasApiKey, lastAIError, type Role } from "./openrouter";
 import { validateCommands, PlanSchema, InterviewReplySchema, CommandSchemaDoc, type EditCommand } from "../schema";
 import { applyCommands, describeTimeline, applyOutputSize, duplicateMediaIds } from "../engine";
 import { CATEGORIES, PRESETS } from "../presets";
@@ -159,6 +159,7 @@ function analysisCard(p: Project) {
 
 export async function handleChat(pid: string, input: ChatInput, emit: Emit) {
   return withLock(`chat:${pid}`, async () => {
+    libCache = await loadLibrary();
     let p = (await loadProject(pid))!;
     if (!p) throw new Error("project not found");
 
@@ -355,7 +356,7 @@ JSON 형식: {"title":"계획 제목","summary":"2~3문장 요약","targetDurati
       }
       // dry run on a copy to catch reference errors before showing the plan
       const dry = structuredClone(p);
-      const res = applyCommands(dry, valid);
+      const res = applyCmds(dry, valid);
       if (res.errors.length) notes.push(`실행할 수 없는 명령 ${res.errors.length}개: ${res.errors.slice(0, 3).map((e) => e.error).join(", ")}`);
       if (dry.timeline.video.length) {
         plan = { id: uid("plan"), createdAt: Date.now(), title: parsed.data.title, summary: parsed.data.summary, targetDuration: parsed.data.targetDuration, format: parsed.data.format, steps: parsed.data.steps, commands: valid, status: "proposed", source: "ai", model: r.model };
@@ -369,7 +370,7 @@ JSON 형식: {"title":"계획 제목","summary":"2~3문장 요약","targetDurati
     else if (!r) notes.push("AI 모델이 응답하지 않아(사용량 제한 등) 규칙 기반으로 계획했어요.");
   }
   const dry = structuredClone(p);
-  applyCommands(dry, validateCommands(plan.commands).valid);
+  applyCmds(dry, validateCommands(plan.commands).valid);
   const stats = { clips: dry.timeline.video.length, captions: dry.timeline.captions.length, music: dry.timeline.music.length, sfx: dry.timeline.sfx.length, duration: timelineDuration(dry.timeline) };
   await updateProject(pid, (x) => { x.plans.push(plan!); x.phase = "plan_review"; x.chat = x.chat.filter((m) => m.id !== working.id); });
   emit({ type: "message", message: { ...working, data: { discard: true } } });
@@ -394,7 +395,7 @@ async function executePlan(pid: string, emit: Emit) {
     if (last && last[0].op === c.op && c.op !== "set_output" && c.op !== "clear") last.push(c); else groups.push([c]);
   }
   for (const g of groups) {
-    const { result } = await updateProject(pid, (x) => applyCommands(x, g));
+    const { result } = await updateProject(pid, (x) => applyCmds(x, g));
     for (const a of result.applied.length > 4 ? [{ op: g[0].op, summary: `${opLabel(g[0].op)} ${result.applied.length}건 적용` }] : result.applied) steps.push({ label: a.summary, state: "done" });
     for (const e of result.errors) steps.push({ label: e.error, state: "error" });
     prog.data = { steps: [...steps], state: "running" };
@@ -457,20 +458,22 @@ ${catalogContext()}
 ${CommandSchemaDoc}
 JSON: {"reply":"무엇을 바꾸는지 사용자에게 한두 문장","commands":[...]}`, 2500);
   if (!r) {
-    const fallback = ruleRevision(p, request);
+    const fallback = ruleRevision(p, request, await loadLibrary());
     if (fallback.commands.length) {
-      const { result } = await updateProject(pid, (x) => applyCommands(x, fallback.commands));
-      await push(pid, msg("assistant", `${fallback.reply}\n${result.applied.map((a) => `• ${a.summary}`).join("\n")}`, { source: "rules" }), emit);
+      const { result } = await updateProject(pid, (x) => applyCmds(x, fallback.commands));
+      await push(pid, msg("assistant", `${fallback.reply}\n${[...result.applied.map((a) => `• ${a.summary}`), ...result.errors.map((e) => `• 실패: ${e.error}`)].join("\n")}`, { source: "rules" }), emit);
+    } else if (/(음악|bgm|배경음|노래)/i.test(request) && /(넣|추가|깔|붙|골라|입혀)/.test(request)) {
+      await push(pid, msg("assistant", "넣을 음악이 아직 없어요. 오른쪽 음악·효과음 탭의 음악 라이브러리에서 음악 파일이나 폴더를 가져온 뒤 다시 말씀해 주세요. 가져온 곡 중 분위기에 맞는 곡을 골라 영상 길이에 맞춰 깔아 드릴게요.", { source: "rules" }), emit);
     } else if (!p.timeline.captions.length && /자막/.test(request) && !/(만들|추가|넣)/.test(request)) {
       await push(pid, msg("assistant", "아직 타임라인에 자막이 없어서 바꿀 자막이 없어요. 자막 탭에서 자막을 추가하거나 \"자막 만들어줘\"처럼 요청해 주세요.", { source: "rules" }), emit);
     } else {
-      await push(pid, msg("assistant", hasApiKey() ? "AI 모델이 지금 응답하지 않아요(무료 모델 사용량 제한일 수 있어요). 잠시 후 다시 요청하거나, 타임라인과 오른쪽 패널에서 직접 수정할 수 있어요." : "AI 연결(OPENROUTER_API_KEY)이 설정되지 않아 자유로운 수정 요청은 처리할 수 없어요. 타임라인과 오른쪽 패널에서 직접 수정할 수 있어요.", { source: "rules", kind: "error" }), emit);
+      await push(pid, msg("assistant", aiFailText(), { source: "rules", kind: "error" }), emit);
     }
     return;
   }
   const { valid, rejected } = validateCommands(r.data.commands ?? []);
   const { result } = await updateProject(pid, (x) => {
-    const res = applyCommands(x, valid);
+    const res = applyCmds(x, valid);
     x.editLog.push({ at: Date.now(), summary: request, commands: valid.length, source: "ai" });
     return res;
   });
@@ -480,9 +483,31 @@ JSON: {"reply":"무엇을 바꾸는지 사용자에게 한두 문장","commands"
 }
 
 /** A few unambiguous requests work without an LLM. */
-function ruleRevision(p: Project, req: string): { reply: string; commands: EditCommand[] } {
+function ruleRevision(p: Project, req: string, library: LibraryTrack[] = []): { reply: string; commands: EditCommand[] } {
   const t = req.replace(/\s+/g, "");
   const cmds: EditCommand[] = [];
+  // "음악 넣어줘 / 깔아줘 / 추가해줘": pick from the user's own library (or an attached audio file)
+  if (/(음악|bgm|배경음|노래)/i.test(t) && /(넣|추가|깔|붙|골라|입혀)/.test(t) && !/(빼|삭제|없애)/.test(t)) {
+    const total = timelineDuration(p.timeline);
+    const intent = intentFromProject(p);
+    const want = intent.mood === "잔잔한" || intent.pace === "slow" ? 0.3 : intent.mood === "신나는" || intent.pace === "fast" ? 0.8 : 0.55;
+    const tracks = library.filter((x) => x.status === "ready" && x.duration > 5)
+      .sort((a, b) => Math.abs((a.features?.energy ?? 0.5) - want) - Math.abs((b.features?.energy ?? 0.5) - want));
+    const ownAudio = p.media.filter((m) => m.kind === "audio" && m.status === "ready" && (m.meta?.duration ?? 0) > 5);
+    const vol = p.media.some((m) => m.analysis?.transcript.length) ? 0.2 : 0.35;
+    if (total > 0 && (tracks.length || ownAudio.length)) {
+      p.timeline.music.forEach((m) => cmds.push({ op: "remove_audio", clip: m.id }));
+      // chain tracks until the whole video is covered
+      const pool: { trackId?: string; mediaId?: string; dur: number }[] = [...tracks.map((x) => ({ trackId: x.id, dur: x.duration })), ...ownAudio.map((m) => ({ mediaId: m.id, dur: m.meta!.duration }))];
+      let at = 0, k = 0;
+      while (at < total - 1 && k < 20) {
+        const src = pool[k % pool.length];
+        const end = Math.min(total, at + src.dur);
+        cmds.push({ op: "add_music", ...(src.trackId ? { trackId: src.trackId } : { mediaId: src.mediaId! }), start: Math.round(at * 100) / 100, end: Math.round(end * 100) / 100, offset: 0, volume: vol, fadeIn: at === 0 ? 1 : 0.5, fadeOut: end >= total - 0.01 ? 2 : 0.5 });
+        at = end; k++;
+      }
+    }
+  }
   if (/(음악|bgm|배경음).*(빼|삭제|없애)/i.test(t)) p.timeline.music.forEach((m) => cmds.push({ op: "remove_audio", clip: m.id }));
   if (/효과음.*(끄|빼|없애)/.test(t)) cmds.push({ op: "set_auto_sfx", enabled: false });
   if (/효과음.*(켜|넣)/.test(t)) cmds.push({ op: "set_auto_sfx", enabled: true });
@@ -547,4 +572,30 @@ JSON: {"captions":[{"clip":클립번호,"text":"자막","emphasis":["단어"]}]}
   const { valid } = validateCommands(cmds);
   const { result } = await updateProject(pid, (x) => applyCommands(x, valid));
   return { label: `장면 내용으로 자막 ${result.applied.length}개 생성 (음성 전사 없음)`, state: "done" };
+}
+
+
+function aiFailText() {
+  if (!hasApiKey()) return "AI 연결(OPENROUTER_API_KEY)이 설정되지 않아 자유로운 수정 요청은 처리할 수 없어요. 타임라인과 오른쪽 패널에서 직접 수정할 수 있어요.";
+  const e = lastAIError();
+  if (e && Date.now() - e.at < 10 * 60_000) return `AI가 이 요청을 처리하지 못했어요. ${e.reason} ${e.hint}\n그동안은 타임라인과 오른쪽 패널에서 직접 수정할 수 있어요.`;
+  return "AI 모델이 지금 응답하지 않아요. 잠시 후 다시 요청하거나, 타임라인과 오른쪽 패널에서 직접 수정할 수 있어요.";
+}
+
+
+/** Music-library tracks referenced by trackId must exist as project media before
+ *  the (pure) engine can place them; link them first, then apply. */
+let libCache: LibraryTrack[] = [];
+function applyCmds(p: Project, cmds: EditCommand[]) {
+  for (const c of cmds) {
+    if (c.op !== "add_music" || !c.trackId || p.media.some((m) => m.libraryId === c.trackId)) continue;
+    const t = libCache.find((x) => x.id === c.trackId && x.status === "ready");
+    if (!t) continue;
+    p.media.push({
+      id: uid("m"), kind: "audio", name: t.name, size: t.size, mime: t.mime, createdAt: Date.now(),
+      status: "ready", original: t.file, proxy: t.file, libraryId: t.id,
+      meta: { duration: t.duration, hasAudio: true, hasVideo: false, audioCodec: t.format },
+    });
+  }
+  return applyCommands(p, cmds);
 }

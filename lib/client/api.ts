@@ -42,6 +42,7 @@ export interface StorageInfo {
 }
 
 export interface ModelsInfo {
+  lastError?: { at: number; reason: string; hint: string; raw: string } | null;
   hasKey: boolean;
   error?: string;
   fetchedAt: number;

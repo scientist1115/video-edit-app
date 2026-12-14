@@ -229,6 +229,10 @@ export async function chat(opts: ChatOptions): Promise<ChatResult> {
         const err = e as Error & { status?: number; retryAfter?: number };
         if (opts.signal?.aborted) throw new Error("canceled");
         attempts.push({ model: m.id, error: err.message });
+        if (err.status === 401 || err.status === 402 || /free-models-per-day/.test(err.message)) {
+          noteAIError(err.message);
+          throw new AIUnavailableError(err.message, attempts); // same for every model, no point trying others
+        }
         if (err.status === 429) {
           const wait = Math.min(60, err.retryAfter ?? 20);
           cooldown.set(m.id, Date.now() + wait * 1000);
@@ -242,7 +246,24 @@ export async function chat(opts: ChatOptions): Promise<ChatResult> {
       }
     }
   }
-  throw new AIUnavailableError(`사용 가능한 모델이 모두 실패했습니다: ${attempts.map((a) => `${a.model} (${a.error})`).join(", ")}`, attempts);
+  const err = new AIUnavailableError(`사용 가능한 모델이 모두 실패했습니다: ${attempts.map((a) => `${a.model} (${a.error})`).join(", ")}`, attempts);
+  noteAIError(attempts.map((a) => a.error).join(" | "));
+  throw err;
+}
+
+/** Last AI failure, translated into something the user can act on. */
+export interface AIErrorInfo { at: number; reason: string; hint: string; raw: string }
+const gErr = globalThis as unknown as { __acsLastAIError?: AIErrorInfo };
+export function lastAIError(): AIErrorInfo | null { return gErr.__acsLastAIError ?? null; }
+export function noteAIError(raw: string) {
+  const r = raw.toLowerCase();
+  let reason = "AI 모델 호출이 실패했어요.", hint = "잠시 후 다시 시도해 주세요.";
+  if (/http 401|no auth|invalid.*key|user not found/.test(r)) { reason = "OpenRouter API 키가 올바르지 않아요."; hint = "Railway Variables의 OPENROUTER_API_KEY 값을 openrouter.ai/keys에서 새로 복사해 넣고 다시 배포하세요."; }
+  else if (/http 402|insufficient|credits/.test(r)) { reason = "OpenRouter 크레딧이 부족해요."; hint = "유료 모델이 선택돼 있다면 AI 모델 탭에서 유료 모델 허용을 끄거나 크레딧을 충전하세요."; }
+  else if (/free-models-per-day|per-day|daily/.test(r)) { reason = "무료 모델의 하루 사용량을 다 썼어요."; hint = "OpenRouter는 크레딧을 산 적 없는 계정의 무료 모델 사용을 하루 50회 정도로 제한해요. 크레딧을 10달러 이상 충전하면 하루 1000회로 늘어나요. 내일(UTC 기준) 다시 풀려요."; }
+  else if (/http 429|rate.?limit/.test(r)) { reason = "무료 모델 사용량 제한(분당 요청 수)에 걸렸어요."; hint = "1~2분 뒤 다시 요청해 주세요."; }
+  else if (/fetch failed|enotfound|econn|timeout|aborted/.test(r)) { reason = "서버에서 OpenRouter에 연결하지 못했어요."; hint = "잠시 후 다시 시도하고, 계속되면 배포 서버의 네트워크 상태를 확인해 주세요."; }
+  gErr.__acsLastAIError = { at: Date.now(), reason, hint, raw: raw.slice(0, 500) };
 }
 
 async function callModel(m: ModelInfo, opts: ChatOptions): Promise<string> {
