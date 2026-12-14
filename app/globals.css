@@ -260,3 +260,15 @@ input, select, textarea { font: inherit; color: inherit; }
   .welcome h1 { font-size: 30px; }
   .topbar .hide-sm { display: none; }
 }
+
+/* live job status above the composer */
+.work-status { display: grid; gap: 10px; margin: 0 0 8px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--gray); font-size: 12.5px; }
+.ws-row { display: grid; gap: 5px; }
+.ws-line { display: flex; align-items: center; gap: 8px; }
+.ws-line strong { font-weight: 600; }
+.ws-pct { margin-left: auto; color: var(--ink-2); }
+.ws-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ink); animation: ws-pulse 1.2s ease-in-out infinite; flex-shrink: 0; }
+@keyframes ws-pulse { 50% { opacity: .25; } }
+.ws-sub { display: flex; gap: 10px; color: var(--ink-2); font-size: 11.5px; min-width: 0; }
+.ws-detail { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (prefers-reduced-motion: reduce) { .ws-dot { animation: none; } }

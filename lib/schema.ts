@@ -44,7 +44,7 @@ export const EditCommandSchema = z.discriminatedUnion("op", [
   z.object({ op: z.literal("style_all_captions"), presetId: z.string(), animation: AnimPatch.optional(), position: Position.optional() }),
   z.object({ op: z.literal("auto_captions"), presetId: z.string().optional(), maxChars: z.coerce.number().int().min(6).max(40).default(16), emphasis: z.array(z.string()).max(30).optional(), animation: AnimPatch.optional(), position: Position.optional() }),
   z.object({ op: z.literal("add_music"), trackId: z.string().optional(), mediaId: z.string().optional(), start: time.default(0), end: time.optional(), offset: time.default(0), volume: num.min(0).max(1).default(0.35), fadeIn: num.min(0).max(10).default(1), fadeOut: num.min(0).max(10).default(1.5) }).refine((v) => v.trackId || v.mediaId, "trackId or mediaId required"),
-  z.object({ op: z.literal("add_sfx"), sfxId: z.string().optional(), mediaId: z.string().optional(), at: time, volume: num.min(0).max(1).default(0.8), duration: num.min(0.05).max(10).optional() }).refine((v) => v.sfxId || v.mediaId, "sfxId or mediaId required"),
+  z.object({ op: z.literal("add_sfx"), sfxId: z.string().optional(), mediaId: z.string().optional(), at: time, volume: num.min(0).max(1).default(0.5), duration: num.min(0.05).max(10).optional() }).refine((v) => v.sfxId || v.mediaId, "sfxId or mediaId required"),
   z.object({ op: z.literal("remove_audio"), clip: z.string() }),
   z.object({ op: z.literal("set_clip_volume"), target: z.union([z.literal("all"), ref]).default("all"), volume: num.min(0).max(1) }),
   z.object({ op: z.literal("set_auto_sfx"), enabled: z.boolean() }),

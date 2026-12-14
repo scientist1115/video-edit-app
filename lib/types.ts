@@ -78,6 +78,7 @@ export interface MediaAsset {
   analysis?: MediaAnalysis;
   jobId?: string;
   libraryId?: string; // when the asset comes from the music library
+  contentHash?: string; // sampled content hash, used to drop duplicate uploads
 }
 
 export interface Transition {

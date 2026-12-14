@@ -286,7 +286,7 @@ function Composer({ draft, setDraft, inputRef }: { draft: string; setDraft: (s: 
   const send = () => {
     const text = draft.trim();
     if ((!text && !ready.length) || pending || busy) return;
-    void studio.sendChat({ text, attachments: ready.map((u) => u.mediaId!) });
+    void studio.sendChat({ text, attachments: [...new Set(ready.map((u) => u.mediaId!))] });
     ready.forEach((u) => studio.removeUpload(u.key));
     setDraft("");
   };
@@ -296,6 +296,7 @@ function Composer({ draft, setDraft, inputRef }: { draft: string; setDraft: (s: 
       onDragOver={(e) => { e.preventDefault(); setDrag(true); }}
       onDragLeave={() => setDrag(false)}
       onDrop={(e) => { e.preventDefault(); setDrag(false); add(e.dataTransfer.files); }}>
+      <WorkStatus />
       <div className={`composer ${drag ? "drag" : ""}`}>
         {mine.length > 0 && (
           <div className="att-list">
@@ -305,13 +306,13 @@ function Composer({ draft, setDraft, inputRef }: { draft: string; setDraft: (s: 
                 <span style={{ minWidth: 0, display: "grid", gap: 3 }}>
                   <span className="att-name" title={u.name}>{u.name}</span>
                   {u.state === "error" ? <span style={{ fontSize: 11, color: "var(--danger)" }}>{u.error}</span> :
-                    u.state === "done" ? <span className="faint" style={{ fontSize: 11 }}>{fmtBytes(u.size)} 업로드 완료</span> :
+                    u.state === "done" ? <span className="faint" style={{ fontSize: 11 }}>{u.duplicate ? "이미 올린 파일과 같아서 기존 파일을 써요" : `${fmtBytes(u.size)} 업로드 완료`}</span> :
                     <span className="bar"><i style={{ width: `${(u.loaded / u.size) * 100}%` }} /></span>}
                   {u.state !== "done" && u.state !== "error" && <span className="faint num" style={{ fontSize: 10.5 }}>{Math.floor((u.loaded / u.size) * 100)}% {u.resumed ? "이어 올리는 중" : u.state === "completing" ? "마무리 중" : ""}</span>}
                 </span>
                 <span className="row" style={{ gap: 2 }}>
                   {u.state === "error" && <button className="btn icon sm ghost" aria-label="다시 시도" onClick={() => studio.retryUpload(u.key)}><IRefresh size={14} /></button>}
-                  <button className="btn icon sm ghost" aria-label={u.state === "done" ? "첨부 제거" : "업로드 취소"} onClick={() => { if (u.state === "done" && u.mediaId && studio.state.project) void import("@/lib/client/api").then(({ api }) => api.deleteMedia(studio.state.project!.id, u.mediaId!)).then(() => studio.refreshJobs()); studio.cancelUpload(u.key); }}><IX size={14} /></button>
+                  <button className="btn icon sm ghost" aria-label={u.state === "done" ? "첨부 제거" : "업로드 취소"} onClick={() => { if (u.state === "done" && u.mediaId && !u.duplicate && studio.state.project) void import("@/lib/client/api").then(({ api }) => api.deleteMedia(studio.state.project!.id, u.mediaId!)).then(() => studio.refreshJobs()); studio.cancelUpload(u.key); }}><IX size={14} /></button>
                 </span>
               </div>
             ))}
@@ -342,4 +343,78 @@ function Composer({ draft, setDraft, inputRef }: { draft: string; setDraft: (s: 
       <input ref={folderRef} type="file" multiple hidden onChange={(e) => { add(e.target.files); e.target.value = ""; }} />
     </div>
   );
+}
+
+
+/** Small live status above the composer while server jobs run, so long
+ *  analyses and renders never look stalled. */
+function WorkStatus() {
+  const project = useStudio((s) => s.project);
+  const jobs = useStudio((s) => s.jobs);
+  const [tick, setNow] = useState(0);
+  const isActive = (st: string) => !["done", "failed", "canceled"].includes(st);
+  const anyActive = jobs.some((j) => isActive(j.status));
+  useEffect(() => {
+    if (!anyActive) return;
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [anyActive]);
+  if (!project || !anyActive) return null;
+  // before the first tick, use the newest server timestamp (no Date.now() during render)
+  const now = tick || Math.max(...jobs.map((j) => j.updatedAt));
+
+  const mediaIds = new Set(project.media.map((m) => m.id));
+  const analyze = jobs.filter((j) => j.type === "analyze" && j.mediaId && mediaIds.has(j.mediaId) && j.status !== "canceled");
+  const render = jobs.find((j) => j.type === "render" && isActive(j.status));
+  const rows: { title: string; detail: string; pct: number; eta?: string }[] = [];
+
+  const activeAnalyze = analyze.filter((j) => isActive(j.status));
+  if (activeAnalyze.length) {
+    // only count the current batch: jobs created since the oldest still-running one, minus a minute
+    const since = Math.min(...activeAnalyze.map((j) => j.createdAt)) - 60_000;
+    const batch = analyze.filter((j) => j.createdAt >= since);
+    const done = batch.filter((j) => j.status === "done" || j.status === "failed");
+    const pct = batch.reduce((a, j) => a + (isActive(j.status) ? j.progress : 1), 0) / batch.length;
+    const running = activeAnalyze.filter((j) => j.startedAt).sort((a, b) => (a.startedAt ?? 0) - (b.startedAt ?? 0));
+    const cur = running[0];
+    const name = cur ? project.media.find((m) => m.id === cur.mediaId)?.name : undefined;
+    const started = Math.min(...batch.map((j) => j.startedAt ?? j.createdAt));
+    const elapsed = (now - started) / 1000;
+    const eta = pct > 0.04 && elapsed > 20 ? (elapsed / pct) * (1 - pct) : undefined;
+    rows.push({
+      title: `영상 분석 중 · ${done.length}/${batch.length}개 완료`,
+      detail: cur ? `${name ?? "파일"}: ${cur.stage}${running.length > 1 ? ` 외 ${running.length - 1}개 동시 진행` : ""}` : "대기 중",
+      pct,
+      eta: eta !== undefined ? `약 ${fmtDur(eta)} 남음 · ${fmtDur(elapsed)} 경과` : `${fmtDur(elapsed)} 경과`,
+    });
+  }
+  if (render) {
+    const elapsed = (now - (render.startedAt ?? render.createdAt)) / 1000;
+    const eta = render.progress > 0.04 && elapsed > 10 ? (elapsed / render.progress) * (1 - render.progress) : undefined;
+    rows.push({ title: "렌더링 중", detail: render.stage, pct: render.progress, eta: eta !== undefined ? `약 ${fmtDur(eta)} 남음 · ${fmtDur(elapsed)} 경과` : `${fmtDur(elapsed)} 경과` });
+  }
+  if (!rows.length) return null;
+  return (
+    <div className="work-status" role="status" aria-live="polite">
+      {rows.map((r) => (
+        <div key={r.title} className="ws-row">
+          <div className="ws-line">
+            <span className="ws-dot" />
+            <strong>{r.title}</strong>
+            <span className="num ws-pct">{Math.floor(r.pct * 100)}%</span>
+          </div>
+          <span className="bar"><i style={{ width: `${Math.max(2, r.pct * 100)}%` }} /></span>
+          <div className="ws-sub"><span className="ws-detail">{r.detail}</span>{r.eta && <span className="num">{r.eta}</span>}</div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function fmtDur(sec: number) {
+  const s = Math.max(0, Math.round(sec));
+  if (s < 60) return `${s}초`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}분 ${s % 60}초`;
+  return `${Math.floor(m / 60)}시간 ${m % 60}분`;
 }

@@ -301,6 +301,12 @@ export function applyCommands(p: Project, commands: EditCommand[]): ApplyResult 
     }
   }
   clampTimeline(p);
+  if (commands.some((c) => c.op === "add_sfx")) {
+    const before = p.timeline.sfx.length;
+    p.timeline.sfx = thinSfx(p.timeline.sfx);
+    const dropped = before - p.timeline.sfx.length;
+    if (dropped) res.applied.push({ op: "add_sfx", summary: `너무 촘촘한 효과음 ${dropped}개 정리 (4초 이내 겹침, 같은 소리 15초 이내 반복)` });
+  }
   if (p.output.autoSfx) applyAutoSfx(p.timeline);
   else p.timeline.sfx = p.timeline.sfx.filter((s) => !s.auto);
   return res;
@@ -329,19 +335,24 @@ export function clampTimeline(p: Project) {
 export function applyAutoSfx(tl: Timeline) {
   const manual = tl.sfx.filter((s) => !s.auto);
   const auto: AudioClip[] = [];
-  const near = (t: number) => manual.some((s) => Math.abs(s.start - t) < 0.25) || auto.some((s) => Math.abs(s.start - t) < 0.25);
-  for (const c of tl.captions) {
+  // Sparse by design: one sound per caption at most, nothing within 6 s of
+  // another effect, and the same sound never twice within 12 s. Repeating a
+  // pop on every caption reads as a noisy loop, not as emphasis.
+  const all = () => [...manual, ...auto];
+  const tooClose = (t: number, id: string) => all().some((s) => Math.abs(s.start - t) < 6 || (s.source.type === "synth" && s.source.sfxId === id && Math.abs(s.start - t) < 12));
+  for (const c of [...tl.captions].sort((a, b) => a.start - b.start)) {
     const picks: { at: number; anim: string }[] = [];
-    if (c.animation.in !== "none") picks.push({ at: c.start, anim: c.animation.in });
     if (c.animation.emphasis !== "none") picks.push({ at: c.start + Math.min(c.animation.duration, (c.end - c.start) / 2), anim: c.animation.emphasis });
     if (c.animation.char !== "none") picks.push({ at: c.start, anim: c.animation.char });
+    if (c.animation.in !== "none") picks.push({ at: c.start, anim: c.animation.in });
     for (const pk of picks) {
       const sfxId = ANIM_BY_ID.get(pk.anim)?.sfx;
       const s = sfxId && SFX_BY_ID.get(sfxId);
-      if (!s || near(pk.at)) continue;
+      if (!s || tooClose(pk.at, s.id)) continue;
       const chars = Array.from(docToPlainText(c.doc)).length;
-      const dur = s.id === "typing" ? Math.max(0.3, Math.min(c.end - pk.at, chars * (ANIM_BY_ID.get(pk.anim)?.charStep ?? 0.06) + 0.15)) : s.duration;
-      auto.push({ id: uid("s"), source: { type: "synth", sfxId: s.id }, start: pk.at, end: pk.at + dur, offset: 0, volume: 0.6, fadeIn: 0, fadeOut: 0, auto: true, label: s.name });
+      const dur = s.id === "typing" ? Math.max(0.3, Math.min(1.5, c.end - pk.at, chars * (ANIM_BY_ID.get(pk.anim)?.charStep ?? 0.06) + 0.15)) : s.duration;
+      auto.push({ id: uid("s"), source: { type: "synth", sfxId: s.id }, start: pk.at, end: pk.at + dur, offset: 0, volume: 0.45, fadeIn: 0, fadeOut: 0, auto: true, label: s.name });
+      break; // one per caption
     }
   }
   tl.sfx = [...manual, ...auto].sort((a, b) => a.start - b.start);
@@ -359,3 +370,34 @@ export function describeTimeline(p: Project): string {
 }
 
 export { clipDuration };
+
+
+/** Media ids that are copies of an earlier asset in the project (same content
+ *  hash, or same byte size + kind + duration + resolution for older uploads). */
+export function duplicateMediaIds(p: Project): Set<string> {
+  const seen = new Map<string, string>();
+  const dup = new Set<string>();
+  for (const m of p.media) {
+    if (m.status === "failed") continue;
+    const keys = [m.contentHash ? `h:${m.contentHash}` : "", `s:${m.kind}|${m.size}|${m.meta?.duration?.toFixed(2) ?? "?"}|${m.meta?.width ?? "?"}x${m.meta?.height ?? "?"}`].filter(Boolean);
+    if (keys.some((k) => seen.has(k))) { dup.add(m.id); continue; }
+    keys.forEach((k) => seen.set(k, m.id));
+  }
+  return dup;
+}
+
+
+/** Removes generated sound effects that would pile up: anything within 4 s of a
+ *  kept effect, or the same sound again within 15 s. Earlier effects win. */
+export function thinSfx(sfx: AudioClip[]): AudioClip[] {
+  const kept: AudioClip[] = [];
+  for (const s of [...sfx].sort((a, b) => a.start - b.start)) {
+    const id = s.source.type === "synth" ? s.source.sfxId : s.source.type === "media" ? s.source.mediaId : "";
+    const clash = kept.some((k) => {
+      const kid = k.source.type === "synth" ? k.source.sfxId : k.source.type === "media" ? k.source.mediaId : "";
+      return Math.abs(k.start - s.start) < 4 || (kid === id && Math.abs(k.start - s.start) < 15);
+    });
+    if (!clash) kept.push(s);
+  }
+  return kept;
+}

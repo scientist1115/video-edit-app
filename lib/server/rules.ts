@@ -4,6 +4,7 @@
 import type { Project, InterviewState, MediaAsset, LibraryTrack } from "../types";
 import type { EditCommand } from "../schema";
 import { PRESETS } from "../presets";
+import { duplicateMediaIds } from "../engine";
 
 export interface Intent {
   platform?: string;
@@ -99,7 +100,7 @@ export function interviewEnough(st: InterviewState) {
 
 // ---------------- rule-based edit planner ----------------
 
-function presetFor(style: Intent["captionStyle"], motion: string): string {
+export function presetFor(style: Intent["captionStyle"], motion: string): string {
   const cat = style === "vlog" ? "vlog" : style === "cinematic" ? "cinematic" : style === "news" ? "news" : style === "minimal" ? "minimal" : "broadcast";
   const list = PRESETS.filter((p) => p.category === cat);
   if (motion === "화려하게" && style === "variety") return "v-emotion-05";
@@ -126,7 +127,8 @@ function scoreWindows(m: MediaAsset) {
 export function rulePlan(p: Project, library: LibraryTrack[]) {
   const intent = intentFromProject(p);
   const answers = Object.fromEntries(p.interview.answers.map((a) => [a.key ?? "", a.answer]));
-  const videos = p.media.filter((m) => (m.kind === "video" || m.kind === "image") && m.status === "ready");
+  const dups = duplicateMediaIds(p);
+  const videos = p.media.filter((m) => (m.kind === "video" || m.kind === "image") && m.status === "ready" && !dups.has(m.id));
   const commands: EditCommand[] = [];
   const steps: string[] = [];
   const aspect = intent.aspect ?? "9:16";
@@ -193,16 +195,23 @@ export function rulePlan(p: Project, library: LibraryTrack[]) {
   } else if (wantsMusic) steps.push("음악 라이브러리가 비어 있어 배경음악은 가져온 뒤 추가할 수 있습니다");
   const sfxOn = intent.sfx !== false && !/쓰지 않/.test(answers.sfx ?? "");
   commands.push({ op: "set_auto_sfx", enabled: sfxOn });
-  // explicit request for SFX: mark the hook and the cuts so it is audible even without captions
+  // explicit request for SFX: a hook hit at the start and a whoosh where the
+  // footage moves to a different source file (a real scene change), sparsely:
+  // at least 20 s apart and at most ~1 per 20 s of video, so it never turns into a loop.
   if (sfxOn && (intent.sfx === true || /적극/.test(answers.sfx ?? "")) && picked.length > 1) {
-    let t = 0;
-    const lens = picked.map((w) => w.end - w.start);
-    commands.push({ op: "add_sfx", sfxId: "dudung", at: 0, volume: 0.7 });
-    lens.slice(0, -1).forEach((len, i) => {
-      t += len - (transition === "cut" ? 0 : 0.4);
-      if (i % 2 === 0) commands.push({ op: "add_sfx", sfxId: "swoosh", at: Math.max(0, Math.round((t - 0.15) * 100) / 100), volume: 0.6 });
-    });
-    steps.push("오프닝에 두둥, 장면 전환에 쉭 효과음");
+    const overlap = transition === "cut" ? 0 : 0.4;
+    let t = 0, lastAt = 0, count = 0;
+    const totalLen = picked.reduce((a, w) => a + (w.end - w.start), 0);
+    const cap = Math.max(1, Math.floor(totalLen / 20));
+    commands.push({ op: "add_sfx", sfxId: "dudung", at: 0, volume: 0.5 });
+    for (let i = 0; i < picked.length - 1; i++) {
+      t += picked[i].end - picked[i].start - overlap;
+      if (picked[i + 1].mediaId === picked[i].mediaId) continue;
+      if (t - lastAt < 20 || count >= cap) continue;
+      commands.push({ op: "add_sfx", sfxId: "swoosh", at: Math.max(0, Math.round((t - 0.15) * 100) / 100), volume: 0.4 });
+      lastAt = t; count++;
+    }
+    steps.push(count ? `오프닝에 두둥, 장면이 바뀌는 곳 ${count}곳에 쉭 효과음 (20초 이상 간격)` : "오프닝에 두둥 효과음");
   }
   return { title: `${intent.platform ?? "영상"} 편집 계획`, summary: `목표 길이 약 ${Math.round(target)}초, ${intent.pace === "fast" ? "빠른" : intent.pace === "slow" ? "여유 있는" : "적당한"} 템포의 편집입니다.`, targetDuration: target, format: aspect, steps, commands };
 }

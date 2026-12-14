@@ -283,6 +283,19 @@ class Studio {
 
   async upload(files: File[], target: "project" | "library" = "project", rightsConfirmed = false): Promise<UploadProgress[]> {
     const project = target === "project" ? await this.ensureProject() : null;
+    // Drop obvious copies before uploading: same byte size and same type as a file
+    // already picked in this batch or already uploading/uploaded here.
+    const seen = new Set(this.state.uploads.filter((u) => u.state !== "error" && u.state !== "canceled").map((u) => `${u.size}|${u.file.type}`));
+    const unique: File[] = [];
+    const dupes: string[] = [];
+    for (const f of files) {
+      const k = `${f.size}|${f.type}`;
+      if (seen.has(k)) { dupes.push(f.name); continue; }
+      seen.add(k);
+      unique.push(f);
+    }
+    if (dupes.length) this.toast(`같은 파일 ${dupes.length}개는 중복이라 제외했어요: ${dupes.slice(0, 3).join(", ")}${dupes.length > 3 ? " 외" : ""}`);
+    files = unique;
     const ups = files.map((f) => new Upload(f, { target, projectId: project?.id, rightsConfirmed }));
     for (const u of ups) {
       this.uploadsMap.set(u.progress.key, u);
@@ -301,6 +314,8 @@ class Studio {
       this.set({ jobs });
       this.poll(500);
     }
+    const serverDupes = results.filter((r) => r.duplicate);
+    if (serverDupes.length) this.toast(`이미 올린 파일과 같은 ${serverDupes.length}개는 다시 분석하지 않고 기존 파일을 써요.`);
     const failed = results.filter((r) => r.state === "error");
     if (failed.length) this.toast(`업로드 실패: ${failed.map((f) => `${f.name} (${f.error})`).join(", ")}`, "error");
     return results;

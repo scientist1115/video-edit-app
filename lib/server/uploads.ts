@@ -1,7 +1,8 @@
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
-import { abs, ensureDir, readJson, writeJsonAtomic, withLock, updateProject, mediaDir, rel, updateLibrary } from "./storage";
+import { abs, ensureDir, readJson, writeJsonAtomic, withLock, updateProject, mediaDir, rel, updateLibrary, loadProject } from "./storage";
+import { createHash } from "node:crypto";
 import { enqueue } from "./queue";
 import { uid } from "../id";
 import type { MediaAsset, MediaKind, LibraryTrack } from "../types";
@@ -23,7 +24,7 @@ export interface UploadSession {
   totalChunks: number;
   received: number[];
   createdAt: number;
-  completed?: { mediaId?: string; trackId?: string };
+  completed?: { mediaId?: string; trackId?: string; duplicate?: boolean };
   rightsConfirmed?: boolean;
 }
 
@@ -125,14 +126,24 @@ export async function completeUpload(id: string) {
       s.completed = { trackId };
     } else {
       const pid = s.projectId!;
-      const mediaId = uid("m");
-      const d = mediaDir(pid, mediaId);
-      const dest = path.join(d, `original${ext}`);
-      await fsp.rename(dataFile(id), dest);
-      const job = await enqueue("analyze", { projectId: pid, mediaId, stage: "분석 대기" });
-      const m: MediaAsset = { id: mediaId, kind, name: s.name, size: s.size, mime: s.mime, createdAt: Date.now(), status: "processing", original: rel(dest), jobId: job.id };
-      await updateProject(pid, (p) => { p.media.push(m); });
-      s.completed = { mediaId };
+      const hash = await sampleHash(dataFile(id), s.size);
+      // serialize per project so two copies finishing together can't both pass the check
+      const done = await withLock(`media-add:${pid}`, async () => {
+        const existing = (await loadProject(pid))?.media.find((m) => m.contentHash === hash && m.status !== "failed");
+        if (existing) {
+          await fsp.rm(dataFile(id), { force: true });
+          return { mediaId: existing.id, duplicate: true };
+        }
+        const mediaId = uid("m");
+        const d = mediaDir(pid, mediaId);
+        const dest = path.join(d, `original${ext}`);
+        await fsp.rename(dataFile(id), dest);
+        const job = await enqueue("analyze", { projectId: pid, mediaId, stage: "분석 대기" });
+        const m: MediaAsset = { id: mediaId, kind, name: s.name, size: s.size, mime: s.mime, createdAt: Date.now(), status: "processing", original: rel(dest), jobId: job.id, contentHash: hash };
+        await updateProject(pid, (p) => { p.media.push(m); });
+        return { mediaId };
+      });
+      s.completed = done;
     }
     await writeJsonAtomic(metaFile(id), s);
     // keep meta for idempotent completes; drop leftovers
@@ -145,4 +156,23 @@ export async function abortUpload(id: string) {
   const s = await loadSession(id);
   if (!s) return;
   await fsp.rm(dir(id), { recursive: true, force: true });
+}
+
+
+/** Hash of size + three 1 MB samples (start, middle, end). Byte-identical copies
+ *  (e.g. Finder's "clip 2.mp4") always match; reading 3 MB keeps it fast for
+ *  multi-GB camera files. */
+async function sampleHash(file: string, size: number) {
+  const h = createHash("sha1");
+  h.update(String(size));
+  const fh = await fsp.open(file, "r");
+  try {
+    const SAMPLE = 1024 * 1024;
+    for (const pos of [0, Math.max(0, Math.floor(size / 2) - SAMPLE / 2), Math.max(0, size - SAMPLE)]) {
+      const buf = Buffer.alloc(Math.min(SAMPLE, size));
+      const { bytesRead } = await fh.read(buf, 0, buf.length, pos);
+      h.update(buf.subarray(0, bytesRead));
+    }
+  } finally { await fh.close(); }
+  return h.digest("hex");
 }

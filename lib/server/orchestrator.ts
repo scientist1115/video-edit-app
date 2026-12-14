@@ -9,13 +9,13 @@ import { uid } from "../id";
 import { updateProject, loadProject, loadLibrary, withLock } from "./storage";
 import { chat, extractJson, AIUnavailableError, hasApiKey, type Role } from "./openrouter";
 import { validateCommands, PlanSchema, InterviewReplySchema, CommandSchemaDoc, type EditCommand } from "../schema";
-import { applyCommands, describeTimeline, applyOutputSize } from "../engine";
+import { applyCommands, describeTimeline, applyOutputSize, duplicateMediaIds } from "../engine";
 import { CATEGORIES, PRESETS } from "../presets";
 import { ANIMATIONS } from "../animations";
 import { COLOR_PRESETS } from "../color";
 import { SFX } from "../sfxCatalog";
-import { nextRuleQuestion, rulePlan, intentFromProject, parseIntent } from "./rules";
-import { timelineDuration } from "../timeline";
+import { nextRuleQuestion, rulePlan, intentFromProject, parseIntent, presetFor } from "./rules";
+import { timelineDuration, layoutVideo } from "../timeline";
 import { fmtTime } from "../timeline";
 
 export type ChatEvent =
@@ -94,7 +94,10 @@ async function aiJson<T>(role: Role, prompt: string, maxTokens = 1500): Promise<
 
 function mediaContext(p: Project, budget = 9000): string {
   const out: string[] = [];
+  const dups = duplicateMediaIds(p);
+  if (dups.size) out.push(`(중복 파일 ${dups.size}개는 목록에서 제외했습니다. 제외된 미디어 id는 사용하지 마세요: ${[...dups].join(", ")})`);
   for (const m of p.media) {
+    if (dups.has(m.id)) continue;
     const mm = m.meta;
     out.push(`■ 미디어 id=${m.id} "${m.name}" 종류=${m.kind} 길이=${mm?.duration?.toFixed(1) ?? "?"}초 ${mm?.width ?? "-"}x${mm?.height ?? "-"} ${mm?.fps ?? "-"}fps 오디오=${mm?.hasAudio ? "있음" : "없음"}`);
     const a = m.analysis;
@@ -330,9 +333,12 @@ ${CommandSchemaDoc}
 - 클립 시간은 반드시 해당 미디어 길이 안에서. 타임라인 시간 = 클립을 순서대로 이어 붙인 시간.
 - 자막 문장은 분석된 음성/장면 내용을 근거로 쓰고, 없는 대사를 지어내지 마세요. 장면 설명형 자막은 괜찮습니다.
 - 강조 단어는 emphasis 배열로 지정합니다.
+- 자막은 반드시 넣습니다(사용자가 자막을 원하지 않은 경우 제외). 음성 전사가 없으면 장면 설명을 근거로 장소·상황·감정을 짧게 담은 장면 자막(예능/여행 브이로그 톤)을 클립마다 또는 2~3개 클립마다 하나씩 넣습니다. 한 자막은 2~4초.
+- 효과음(add_sfx)은 꼭 필요한 순간에만: 영상 1분당 최대 2~3개, 서로 15초 이상 간격, 같은 효과음 연속 사용 금지, volume 0.3~0.5. 모든 컷 전환마다 넣지 마세요.
+- 긴 영상은 클립 하나를 3~8초로 잡고 add_clip은 최대 80개까지만 씁니다.
 JSON 형식: {"title":"계획 제목","summary":"2~3문장 요약","targetDuration":초,"format":"9:16|16:9|1:1|4:5|source","steps":["사용자에게 보여줄 단계 설명", ...],"commands":[...]}`;
 
-  const r = await aiJson<unknown>("planner", prompt, 4000);
+  const r = await aiJson<unknown>("planner", prompt, 8000);
   if (r) {
     const parsed = PlanSchema.safeParse(r.data);
     if (parsed.success) {
@@ -391,6 +397,14 @@ async function executePlan(pid: string, emit: Emit) {
     const { result } = await updateProject(pid, (x) => applyCommands(x, g));
     for (const a of result.applied.length > 4 ? [{ op: g[0].op, summary: `${opLabel(g[0].op)} ${result.applied.length}건 적용` }] : result.applied) steps.push({ label: a.summary, state: "done" });
     for (const e of result.errors) steps.push({ label: e.error, state: "error" });
+    prog.data = { steps: [...steps], state: "running" };
+    await replaceMsg(pid, { ...prog }, emit);
+    emit({ type: "project", project: (await loadProject(pid))! });
+  }
+  // a plan without captions (no speech transcript, or the model skipped them) still gets captions
+  const capStep = await ensureCaptions(pid);
+  if (capStep) {
+    steps.push(capStep);
     prog.data = { steps: [...steps], state: "running" };
     await replaceMsg(pid, { ...prog }, emit);
     emit({ type: "project", project: (await loadProject(pid))! });
@@ -479,4 +493,58 @@ function ruleRevision(p: Project, req: string): { reply: string; commands: EditC
   if (/자막.*위로/.test(t)) p.timeline.captions.forEach((_, i) => cmds.push({ op: "update_caption", caption: i, position: "top" }));
   if (/자막.*아래로/.test(t)) p.timeline.captions.forEach((_, i) => cmds.push({ op: "update_caption", caption: i, position: "bottom" }));
   return { reply: "규칙 기반으로 다음을 바꿨어요.", commands: cmds };
+}
+
+
+/** Fills an empty caption track after a plan runs: speech captions from the
+ *  transcript when there is one, otherwise short scene captions written by the
+ *  caption model from the analysed scene descriptions. Returns a progress label. */
+async function ensureCaptions(pid: string): Promise<{ label: string; state: string } | null> {
+  const p = (await loadProject(pid))!;
+  const intent = intentFromProject(p);
+  if (intent.captionStyle === "none" || p.timeline.captions.length || !p.timeline.video.length) return null;
+  const answers = Object.fromEntries(p.interview.answers.map((a) => [a.key ?? "", a.answer]));
+  const presetId = presetFor(intent.captionStyle ?? "variety", answers.motion ?? "");
+  const vertical = p.output.height > p.output.width;
+  const used = new Set(p.timeline.video.map((c) => c.mediaId));
+  const media = p.media.filter((m) => used.has(m.id));
+
+  if (media.some((m) => m.analysis?.transcript.length)) {
+    const { result } = await updateProject(pid, (x) => applyCommands(x, [{ op: "auto_captions", presetId, maxChars: vertical ? 14 : 24 }]));
+    if (result.applied.length && (await loadProject(pid))!.timeline.captions.length) return { label: "음성 전사로 자막 생성", state: "done" };
+  }
+
+  const placed = layoutVideo(p.timeline.video);
+  const rows = placed.map((pl, i) => {
+    const m = p.media.find((x) => x.id === pl.clip.mediaId);
+    const scenes = (m?.analysis?.scenes ?? []).filter((s) => s.description && s.end > pl.clip.in && s.start < pl.clip.out);
+    return { i, start: pl.start, end: pl.end, name: m?.name ?? "", desc: scenes.map((s) => `${s.description}${s.mood ? ` (${s.mood})` : ""}`).join(" / ") };
+  });
+  const described = rows.filter((r) => r.desc);
+  if (!described.length) return { label: "음성 전사와 장면 분석 결과가 없어 자막을 자동으로 만들지 못했어요. 자막 탭에서 추가할 수 있어요.", state: "warn" };
+
+  const r = await aiJson<{ captions?: { clip: number; text: string; emphasis?: string[] }[] }>("captions", `영상 편집 자막을 씁니다. 사용자 요청: "${p.brief}"
+음성 전사가 없어서, 각 클립의 장면 설명만 보고 화면 위에 띄울 짧은 자막을 씁니다.
+규칙:
+- 요청한 톤(예: 예능, 여행 브이로그)에 맞게 장소·상황·감정을 짧게. 한 자막 ${vertical ? 16 : 26}자 이내.
+- 장면 설명에 없는 사실(사람 이름, 대사, 숫자)은 지어내지 않습니다.
+- 모든 클립에 넣지 말고, 흐름상 의미 있는 클립에 넣되 대략 2~3개 클립마다 하나 이상.
+- 강조할 단어 0~2개를 emphasis에.
+클립 목록:
+${described.slice(0, 120).map((x) => `[${x.i}] ${x.start.toFixed(1)}-${x.end.toFixed(1)}초: ${x.desc}`).join("\n")}
+JSON: {"captions":[{"clip":클립번호,"text":"자막","emphasis":["단어"]}]}`, 3000);
+  if (!r?.data.captions?.length) return { label: hasApiKey() ? "장면 자막을 만들지 못했어요 (AI 응답 없음). 자막 탭에서 추가할 수 있어요." : "음성 전사가 없고 AI 연결이 없어 자막을 자동으로 만들지 못했어요.", state: "warn" };
+  const cmds: EditCommand[] = [];
+  for (const c of r.data.captions) {
+    const pl = placed[Number(c.clip)];
+    const text = String(c.text ?? "").trim().slice(0, 60);
+    if (!pl || !text) continue;
+    const start = Math.round((pl.start + 0.3) * 100) / 100;
+    const end = Math.round(Math.min(pl.end - 0.05, start + Math.max(2, Math.min(3.5, text.length * 0.18 + 1))) * 100) / 100;
+    if (end - start < 0.8) continue;
+    cmds.push({ op: "add_caption", text, start, end, presetId, emphasis: (c.emphasis ?? []).filter((w) => text.includes(w)).slice(0, 2) });
+  }
+  const { valid } = validateCommands(cmds);
+  const { result } = await updateProject(pid, (x) => applyCommands(x, valid));
+  return { label: `장면 내용으로 자막 ${result.applied.length}개 생성 (음성 전사 없음)`, state: "done" };
 }

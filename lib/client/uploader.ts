@@ -15,9 +15,11 @@ export interface UploadProgress {
   resumed?: boolean;
   mediaId?: string;
   trackId?: string;
+  duplicate?: boolean; // server found the same file already in the project
+  skipped?: boolean; // dropped client-side as a copy of another selected file
 }
 
-interface Session { id: string; chunkSize: number; totalChunks: number; received: number[]; completed?: { mediaId?: string; trackId?: string } }
+interface Session { id: string; chunkSize: number; totalChunks: number; received: number[]; completed?: { mediaId?: string; trackId?: string; duplicate?: boolean } }
 
 export const fingerprint = (f: File) => `${f.name}|${f.size}|${f.lastModified}`;
 
@@ -93,7 +95,7 @@ export class Upload {
 
   private async finish(s: Session) {
     await idbDel("uploads", fingerprint(this.progress.file));
-    this.set({ state: "done", loaded: this.progress.size, mediaId: s.completed?.mediaId, trackId: s.completed?.trackId });
+    this.set({ state: "done", loaded: this.progress.size, mediaId: s.completed?.mediaId, trackId: s.completed?.trackId, duplicate: !!s.completed?.duplicate });
     return this.progress;
   }
 

@@ -11,7 +11,7 @@ export async function GET(_req: NextRequest, ctx: RouteContext<"/api/projects/[i
     const p = await loadProject(id);
     if (!p) return fail("project not found", 404);
     const jobs = await listJobs((j) => j.projectId === id);
-    return json({ project: p, jobs: jobs.slice(0, 30) });
+    return json({ project: p, jobs: jobs.slice(0, 150).map((j) => ({ ...j, log: j.log.slice(-20) })) });
   });
 }
 
